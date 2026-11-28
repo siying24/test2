@@ -43,6 +43,19 @@
 
 #define TCS34725_ENABLE_PON    0x01 // 开启内部振荡器
 #define TCS34725_ENABLE_AEN    0x02 // 开启 RGBC ADC 采集
+
+// PD 参数 (已针对 5ms 周期和 [-40 ~ +40] 误差范围初步整定)
+// Kp: 比例系数，决定转向力度。越大转得越急，过大易高频蛇行
+// Kd: 微分系数，阻尼作用。抑制摆尾，越大进出弯越稳，过大易高频抖动
+
+// ================= 起步快 + 慢巡航 + 外强内弱转向 PD 参数 =================
+// ================= 乖乖转弯版（无暴力反转，平滑画弧） =================
+#define BASE_SPEED        68      // 直道巡航速度（你刚才测出能稳稳走直的速度）
+#define START_BOOST_SPEED   92      // 起步助推速度
+#define START_BOOST_MS      140     // 起步助推时间
+#define LINE_KP             1.65f   // 温和比例系数（不再暴力满舵）
+#define LINE_KD             2.20f   // 强阻尼，防止车头甩过头
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -98,22 +111,19 @@ uint8_t TCS34725_ReadReg(uint8_t reg)
     return val;
 }
 
-// 初始化 TCS34725
+
+// 1. 加快采样速度到 24ms (0xF6)，并开启 16x 增益 (0x02) 适应高速扫卡
 uint8_t TCS34725_Init(void)
 {
     uint8_t id = TCS34725_ReadReg(TCS34725_ID);
-    // TCS34725 的设备 ID 为 0x44，TCS34727 为 0x4D
     if (id != 0x44 && id != 0x4D)
     {
-        return 0; // 未检测到传感器
+        return 0;
     }
 
-    // 设置积分时间: 0xEB 对应约 50ms (数值越小积分时间越长，灵敏度越高)
-    TCS34725_WriteReg(TCS34725_ATIME, 0xEB);
-    // 设置增益: 0x01 对应 4x 增益 (可选: 0x00=1x, 0x01=4x, 0x02=16x, 0x03=60x)
-    TCS34725_WriteReg(TCS34725_CONTROL, 0x01);
+    TCS34725_WriteReg(TCS34725_ATIME, 0xF6);   // 积分时间缩短为 24ms，高速不漏扫
+    TCS34725_WriteReg(TCS34725_CONTROL, 0x02); // 16x 增益，弥补积分时间缩短后的亮度
 
-    // 上电并开启 ADC
     TCS34725_WriteReg(TCS34725_ENABLE, TCS34725_ENABLE_PON);
     HAL_Delay(3);
     TCS34725_WriteReg(TCS34725_ENABLE, TCS34725_ENABLE_PON | TCS34725_ENABLE_AEN);
@@ -143,48 +153,41 @@ typedef enum {
     COLOR_BLUE  = 3
 } DetectedColor_t;
 
+// 2. 去掉 2 次连续确认延迟，单次扫到即刻锁定（适配 70 速度）
 DetectedColor_t TCS34725_GetColor(uint8_t print_uart)
 {
     uint16_t r, g, b, c;
     TCS34725_GetRawData(&r, &g, &b, &c);
 
-    if (c < 50)
-    {
-        return COLOR_NONE;
-    }
+    if (c < 40) return COLOR_NONE;
 
     float r_cal = (float)r;
     float g_cal = (float)g;
-    float b_cal = (float)b * 1.25f;
+    float b_cal = (float)b * 1.35f;
+    float c_val = (float)c;
 
     DetectedColor_t result = COLOR_NONE;
 
-    if (r_cal > g_cal * 1.2f && r_cal > b_cal * 1.2f)
+    // 红色保持高门槛防白地板；浅蓝色看 B 压过 R 和 G；绿色看 G 压过 R 和 B
+    if (r_cal > c_val * 0.48f && r_cal > g_cal * 1.5f && r_cal > b_cal * 1.5f)
     {
         result = COLOR_RED;
-        if (print_uart)
-        {
-            sprintf(color_tx_buf, "red   (R:%u G:%u B:%u C:%u)\r\n", r, g, b, c);
-            HAL_UART_Transmit(&huart1, (uint8_t *)color_tx_buf, strlen(color_tx_buf), 100);
-        }
     }
-    else if (g_cal > r_cal * 1.15f && g_cal > b_cal * 1.15f)
-    {
-        result = COLOR_GREEN;
-        if (print_uart)
-        {
-            sprintf(color_tx_buf, "green (R:%u G:%u B:%u C:%u)\r\n", r, g, b, c);
-            HAL_UART_Transmit(&huart1, (uint8_t *)color_tx_buf, strlen(color_tx_buf), 100);
-        }
-    }
-    else if (b_cal > r_cal * 1.15f && b_cal > g_cal * 1.15f)
+    else if (b_cal > r_cal * 1.30f && b_cal > g_cal * 1.08f)
     {
         result = COLOR_BLUE;
-        if (print_uart)
-        {
-            sprintf(color_tx_buf, "blue  (R:%u G:%u B:%u C:%u)\r\n", r, g, b, c);
-            HAL_UART_Transmit(&huart1, (uint8_t *)color_tx_buf, strlen(color_tx_buf), 100);
-        }
+    }
+    else if (g_cal > c_val * 0.38f && g_cal > r_cal * 1.30f && g_cal > b_cal * 1.20f)
+    {
+        result = COLOR_GREEN;
+    }
+
+    if (print_uart && result != COLOR_NONE)
+    {
+        const char *name = (result == COLOR_RED) ? "red" :
+                           (result == COLOR_GREEN) ? "green" : "blue";
+        sprintf(color_tx_buf, "%s (R:%u G:%u B:%u C:%u)\r\n", name, r, g, b, c);
+        HAL_UART_Transmit(&huart1, (uint8_t *)color_tx_buf, strlen(color_tx_buf), 100);
     }
 
     return result;
@@ -242,6 +245,7 @@ void Motor_Left_SetSpeed(int speed)
 // 控制右电机 (ENB=PA1/TIM2_CH2, IN3=PA4, IN4=PA5), speed 范围: -100 ~ 100
 void Motor_Right_SetSpeed(int speed)
 {
+	speed = (int)(speed * 0.99f);
     if (speed > 100) speed = 100;
     if (speed < -100) speed = -100;
 
@@ -285,16 +289,13 @@ typedef enum {
     MODE_AUTO   = 1
 } SystemMode_t;
 
-SystemMode_t current_mode   = MODE_MANUAL;
-uint8_t      target_branch  = 1;     // 目标球位：1=Red, 2=Blue, 3=Green
-uint8_t      color_locked   = 0;     // 1 = 已锁定目标颜色
-uint8_t      junction_count = 0;     // 已经过的左侧岔路口数量
-uint8_t      in_branch      = 0;     // 1 = 已经拐进目标支路，正在冲向终点横杠
-
-uint32_t     junction_cooldown = 0;  // 岔路口防重复计数冷却
-uint32_t     branch_enter_tick = 0;  // 拐入支路时刻
-uint32_t     white_start_tick  = 0;  // 全白计时（抗虚线干扰）
-int          last_error        = 0;
+SystemMode_t current_mode     = MODE_MANUAL;
+uint8_t      target_branch    = 1;     // 目标球位：1=Red, 2=Blue, 3=Green
+uint8_t      color_locked     = 0;     // 1 = 已锁定目标颜色
+uint8_t      reset_auto_state = 0;     // 1 = 每次切入 Auto 时重置计数状态
+uint32_t     white_start_tick = 0;     // 全白计时（抗噪缓冲）
+int          pd_last_error    = 0;     // 【补充】PD 上一次偏差
+int          last_valid_dir   = 0;     // 【补充】最近一次有效偏离方向 (-1左, +1右)
 
 // 手动发送 '1' / '2' / '3' 覆盖目标
 void Set_Target_Manual_Override(uint8_t branch)
@@ -312,12 +313,11 @@ void Toggle_Mode(void)
 {
     if (current_mode == MODE_MANUAL)
     {
-        junction_count    = 0;
-        in_branch         = 0;
-        junction_cooldown = 0;
-        white_start_tick  = 0;
-        last_error        = 0;
-        current_mode      = MODE_AUTO;
+        reset_auto_state = 1; // 通知 Auto_Task_Run 清零右转与岔路口计数
+        white_start_tick = 0;
+        pd_last_error    = 0; // 【修改】清零 PD 历史误差
+        last_valid_dir   = 0; // 【修改】清零方向记忆
+        current_mode     = MODE_AUTO;
         HAL_UART_Transmit(&huart1, (uint8_t *)"Switched to: AUTO\r\n", 19, 100);
     }
     else
@@ -329,58 +329,230 @@ void Toggle_Mode(void)
     }
 }
 
-// 常规 11 档平滑循迹（自带虚线抗干扰 + 90°直角弯自适应）
-void Follow_Line_Smooth(uint8_t s1, uint8_t s2, uint8_t s3, uint8_t s4, uint8_t s5, uint32_t now)
+// 升级版：平滑 PD 循迹 + 90°直角弯与丢线保护
+// 死区跳过函数：确保只要给指令，轮子就一定能克服地面摩擦力转起来
+// 仅对正转做死区补偿，内侧轮允许降到 0（靠外侧轮单边推力转弯，省电且万向轮不易卡死）
+
+static uint32_t straight_start_tick = 0;
+
+
+void Follow_Line_Smooth(uint8_t s1, uint8_t s2, uint8_t s3,
+                        uint8_t s4, uint8_t s5, uint32_t now)
 {
+    // ===== 90度转弯状态机变量 =====
+    static uint8_t  turn_active     = 0;
+    static int      turn_direction  = 0;   // -1 = 左转，1 = 右转
+    static uint8_t  turn_seen_lost  = 0;
+    static uint8_t  turn_armed      = 1;
+    static uint32_t turn_start_tick = 0;
+
+    // 每次重新切入 AUTO 模式时，自动重置转弯状态机
+    if (reset_auto_state)
+    {
+        turn_active         = 0;
+        turn_direction      = 0;
+        turn_seen_lost      = 0;
+        turn_armed          = 1;
+        turn_start_tick     = 0;
+        straight_start_tick = 0;
+    }
+
     uint8_t active_count = s1 + s2 + s3 + s4 + s5;
-    int error = 0;
 
-    if (active_count > 0)
+    // ===== 1. 正在执行90度转弯 =====
+    if (turn_active)
     {
-        white_start_tick = 0;
-        int weighted_sum = (s1 * -4) + (s2 * -2) + (s3 * 0) + (s4 * 2) + (s5 * 4);
-        error = weighted_sum / active_count;
-        last_error = error;
-    }
-    else
-    {
-        if (white_start_tick == 0) white_start_tick = now;
+        uint32_t elapsed = now - turn_start_tick;
 
-        // 250ms 以内的短暂全白视为虚线间隙，保持直行；超过 250ms 视为急弯丢线，按最后方向强力找线
-        if (now - white_start_tick < 250)
-            error = 0;
+        // 第一步：中间传感器 s3 先离开原来的直道黑线
+        if (!turn_seen_lost)
+        {
+            if (!s3)
+            {
+                turn_seen_lost = 1;
+            }
+        }
+        // 第二步：离开旧线后，只要中间任意一颗传感器(s2/s3/s4)扫到新黑线，立刻强力反接刹停！
+        else if ((s2 || s3 || s4) && (elapsed > 80))
+        {
+            // 45ms 强力反向急刹，瞬间抵消 (-74, 100) 的旋转惯性
+            if (turn_direction == -1) Car_Move(75, -75);
+            else                      Car_Move(-75, 75);
+            HAL_Delay(45);
+
+            Car_Stop();
+            turn_active         = 0;
+            turn_direction      = 0;
+            turn_seen_lost      = 0;
+            turn_armed          = 0;
+            pd_last_error       = 0;
+            straight_start_tick = 0;
+            return;
+        }
+
+        // 安全超时：850ms 仍未重新咬线则强制停转
+        if (elapsed > 850)
+        {
+            Car_Stop();
+            turn_active     = 0;
+            turn_direction  = 0;
+            turn_seen_lost  = 0;
+            turn_armed      = 0;
+            pd_last_error   = 0;
+            return;
+        }
+
+        // 【核心策略：高扭矩脉冲转向】
+        // 前 120ms 持续全扭矩破开地面静摩擦起步；120ms 后采用“14ms 强推 + 6ms 滑行”控速，既转得动又不甩过头！
+        uint8_t drive_phase = (elapsed < 120) || ((elapsed % 20) < 14);
+
+        if (drive_phase)
+        {
+            if (turn_direction == -1) Car_Move(-74, 100); // 强力左转脉冲
+            else                      Car_Move(100, -74); // 强力右转脉冲
+        }
         else
-            error = (last_error < 0) ? -5 : ((last_error > 0) ? 5 : 0);
+        {
+            Car_Stop(); // 短暂滑行 6ms，给传感器留出清晰的捕线窗口
+        }
+        return;
     }
 
-    switch (error)
+    // ===== 2. 重新回到中间黑线，才允许识别下一个90度弯 =====
+    if (!turn_armed)
     {
-        case 0:   Car_Move(55, 55);  break;
-        case -1:  Car_Move(45, 58);  break;
-        case -2:  Car_Move(32, 60);  break;
-        case -3:  Car_Move(12, 62);  break;
-        case -4:  Car_Move(-28, 65); break;
-        case -5:  Car_Move(-48, 65); break;
-        case 1:   Car_Move(58, 45);  break;
-        case 2:   Car_Move(60, 32);  break;
-        case 3:   Car_Move(62, 12);  break;
-        case 4:   Car_Move(65, -28); break;
-        case 5:   Car_Move(65, -48); break;
+        if (!s1 && !s2 && s3 && !s4 && !s5)
+        {
+            turn_armed = 1;
+        }
     }
+
+    // ===== 3. 检测左边90度弯 =====
+    if (turn_armed && s1 && s2 && (s3 || s4) && !s5)
+    {
+        turn_active         = 1;
+        turn_direction      = -1;
+        turn_seen_lost      = 0;
+        turn_start_tick     = now;
+        straight_start_tick = 0;
+        pd_last_error       = 0;
+        last_valid_dir      = -1;
+
+        Car_Move(-74, 100); // 瞬间满扭矩破开静摩擦
+        return;
+    }
+
+    // ===== 4. 检测右边90度弯 =====
+    if (turn_armed && s5 && s4 && (s3 || s2) && !s1)
+    {
+        turn_active         = 1;
+        turn_direction      = 1;
+        turn_seen_lost      = 0;
+        turn_start_tick     = now;
+        straight_start_tick = 0;
+        pd_last_error       = 0;
+        last_valid_dir      = 1;
+
+        Car_Move(100, -74); // 瞬间满扭矩破开静摩擦
+        return;
+    }
+
+    // ===== 5. 全白丢线保护（保持高扭矩避免卡死）=====
+    if (active_count == 0)
+    {
+        straight_start_tick = 0;
+        if (last_valid_dir < 0)
+        {
+            Car_Move(-74, 96);
+        }
+        else
+        {
+            Car_Move(96, -74);
+        }
+        return;
+    }
+
+    // ===== 6. 中间传感器检测到黑线，起步助推后匀速直行 =====
+    if (!s1 && !s2 && s3 && !s4 && !s5)
+    {
+        pd_last_error = 0;
+        if (straight_start_tick == 0)
+        {
+            straight_start_tick = now;
+        }
+
+        if (now - straight_start_tick < START_BOOST_MS)
+        {
+            Car_Move(START_BOOST_SPEED, START_BOOST_SPEED);
+        }
+        else
+        {
+            Car_Move(BASE_SPEED, BASE_SPEED);
+        }
+        return;
+    }
+
+    // ===== 7. 普通小弯道：平滑 PD 画弧循迹 =====
+    straight_start_tick = 0;
+
+    int weighted_sum = (s1 * -40) + (s2 * -20) + (s3 * 0) + (s4 * 20) + (s5 * 40);
+    int error = weighted_sum / active_count;
+
+    if (error != 0)
+    {
+        last_valid_dir = (error < 0) ? -1 : 1;
+    }
+
+    int derivative = error - pd_last_error;
+    pd_last_error  = error;
+
+    int turn_pwm    = (int)(LINE_KP * error + LINE_KD * derivative);
+    int abs_err     = (error < 0) ? -error : error;
+    int corner_base = BASE_SPEED - (abs_err / 2);
+
+    int left_speed  = corner_base + turn_pwm;
+    int right_speed = corner_base - turn_pwm;
+
+    if (left_speed > 98)  left_speed = 98;
+    if (left_speed < 0)   left_speed = 0;
+    if (right_speed > 98) right_speed = 98;
+    if (right_speed < 0)  right_speed = 0;
+
+    Car_Move(left_speed, right_speed);
 }
 
-// 自动模式主任务（每 20ms 执行一次）
+
+// 自动模式主任务（每 5ms 执行一次）
 void Auto_Task_Run(void)
 {
     uint32_t now = HAL_GetTick();
 
-    uint8_t s1 = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_7)  == GPIO_PIN_RESET) ? 1 : 0;
-    uint8_t s2 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0)  == GPIO_PIN_RESET) ? 1 : 0;
-    uint8_t s3 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_1)  == GPIO_PIN_RESET) ? 1 : 0;
-    uint8_t s4 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_10) == GPIO_PIN_RESET) ? 1 : 0;
-    uint8_t s5 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_11) == GPIO_PIN_RESET) ? 1 : 0;
+    // 【核心修复】根据实测纠正左右物理顺序：PB11 在物理最左(s1)，PA7 在物理最右(s5)
+    uint8_t s1 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_11) == GPIO_PIN_SET) ? 1 : 0; // 物理最左
+    uint8_t s2 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_10) == GPIO_PIN_SET) ? 1 : 0; // 物理左二
+    uint8_t s3 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_1)  == GPIO_PIN_SET) ? 1 : 0; // 物理中间
+    uint8_t s4 = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0)  == GPIO_PIN_SET) ? 1 : 0; // 物理右二
+    uint8_t s5 = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_7)  == GPIO_PIN_SET) ? 1 : 0; // 物理最右
 
-    // 1. 地面扫描颜色锁定目标（未手动锁定时持续检测）
+    static uint8_t  junction_count      = 0;
+    static uint32_t junction_cooldown   = 0;
+    static uint8_t  in_branch           = 0;
+    static uint32_t branch_enter_tick   = 0;
+    static uint8_t  right_turn_count    = 0; // 记录扫完色卡后经过的右转次数
+    static uint32_t right_turn_cooldown = 0; // 右转防抖冷却时间
+
+    if (reset_auto_state)
+    {
+        junction_count      = 0;
+        junction_cooldown   = 0;
+        in_branch           = 0;
+        branch_enter_tick   = 0;
+        right_turn_count    = 0;
+        right_turn_cooldown = 0;
+        reset_auto_state    = 0;
+    }
+
+    // 1. 还没锁定目标颜色时，持续扫描色卡（传参 0 避免高频刷屏串口）
     if (!color_locked)
     {
         DetectedColor_t c = TCS34725_GetColor(0);
@@ -404,60 +576,81 @@ void Auto_Task_Run(void)
         }
     }
 
-    // 2. 如果已经拐入目标支路：走到底部横杠（>=4路同时压黑）即停车并切回 Manual
-    if (in_branch)
-    {
-        // 刚拐弯的前 300ms 维持左转甩尾进支路，之后交回常规直线循迹
-        if (now - branch_enter_tick < 300)
+    // 2. 如果已经拐入目标支路：先停顿 150ms 稳住车身，再左转 280ms 进支路，最后沿线走到底部横杠停车
+        if (in_branch)
         {
-            Car_Move(-45, 60);
+            uint32_t branch_elapsed = now - branch_enter_tick;
+
+            // 阶段 A：0 ~ 150ms 先刹停吃掉惯性
+            if (branch_elapsed < 150)
+            {
+                Car_Stop();
+                return;
+            }
+            // 阶段 B：150 ~ 420ms 可控速度左转，一旦已经转过 80ms 且中间压到支路黑线，立刻提前结束转向开始沿线走！
+            if (branch_elapsed < 420)
+            {
+                if (branch_elapsed > 230 && (s2 || s3 || s4))
+                {
+                    // 已经提前咬住支路黑线，直接跳出阶段 B 进入沿线巡航！
+                    branch_enter_tick = now - 420;
+                }
+                else
+                {
+                    Car_Move(-66, 84);
+                    return;
+                }
+            }
+
+            Follow_Line_Smooth(s1, s2, s3, s4, s5, now);
             return;
         }
 
-        // 压到支路尽头的横杠（4路或5路全黑）-> 到达终点！
-        if ((s1 + s2 + s3 + s4 + s5) >= 4)
-        {
-            Car_Stop();
-            current_mode = MODE_MANUAL;
-            color_locked = 0;
-            HAL_UART_Transmit(&huart1, (uint8_t *)"ARRIVED BALL! Switched to MANUAL.\r\n", 35, 100);
-            return;
-        }
+        // 3. 扫完色卡后，先数够 2 次右转弯（70速度下冷却设为 550ms）
+            if (color_locked && (right_turn_count < 2))
+            {
+                if ((!s1 && s5 && (s3 || s4)) && (now - right_turn_cooldown > 550))
+                {
+                    right_turn_count++;
+                    right_turn_cooldown = now;
+                    if (right_turn_count == 2)
+                    {
+                        junction_cooldown = now;
+                    }
+                    char rmsg[32];
+                    sprintf(rmsg, "Right Turn #%d / 2\r\n", right_turn_count);
+                    HAL_UART_Transmit(&huart1, (uint8_t *)rmsg, strlen(rmsg), 20);
+                }
+            }
 
-        Follow_Line_Smooth(s1, s2, s3, s4, s5, now);
-        return;
-    }
+            // 4. 只有完成第 2 次右转 (right_turn_count >= 2) 后，才开始数左侧乒乓球岔路口！
+            if (color_locked && (right_turn_count >= 2) && (s1 && s2 && s3) && (now - junction_cooldown > 400))
+            {
+                junction_count++;
+                junction_cooldown = now;
 
-    // 3. 常规巡线过程中数左侧 T 字岔路口（s1 && s2 && s3 同时变黑）
-    // 注意：前半段只有两个右转弯（右侧压黑），不会触发左侧岔路口计数！
-    if ((s1 && s2 && s3) && (now - junction_cooldown > 450))
-    {
-        junction_count++;
-        junction_cooldown = now;
+                char msg[36];
+                sprintf(msg, "Left Junction #%d / Target #%d\r\n", junction_count, target_branch);
+                HAL_UART_Transmit(&huart1, (uint8_t *)msg, strlen(msg), 20);
 
-        char msg[36];
-        sprintf(msg, "Left Junction #%d / Target #%d\r\n", junction_count, target_branch);
-        HAL_UART_Transmit(&huart1, (uint8_t *)msg, strlen(msg), 100);
+                if (junction_count == target_branch)
+                {
+                    in_branch         = 1;
+                    branch_enter_tick = now;
+                    Car_Stop(); // 先立刻刹停稳住，下一周期进入阶段 A 停顿
+                    return;
+                }
+            }
 
-        // 达到目标岔路口编号 -> 触发左转进支路！
-        if (junction_count == target_branch)
-        {
-            in_branch         = 1;
-            branch_enter_tick = now;
-            Car_Move(-45, 60);
-            return;
-        }
-    }
-
-    // 如果经过非目标岔路口，强制直行冲过，防止被左侧黑线吸偏
-    if ((s1 && s2) && (junction_count < target_branch))
-    {
-        Car_Move(55, 55);
-    }
-    else
-    {
-        Follow_Line_Smooth(s1, s2, s3, s4, s5, now);
-    }
+            // 5. 路过非目标的左侧岔路口时，保持 BASE_SPEED(62) 慢速直行通过，防止速度太快漏扫下一个目标路口
+            if (color_locked && (right_turn_count >= 2) && (s1 && s2 && !s5) && (junction_count < target_branch))
+            {
+                Car_Move(BASE_SPEED, BASE_SPEED);
+            }
+            else
+            {
+                Follow_Line_Smooth(s1, s2, s3, s4, s5, now);
+            }
 }
 /* USER CODE END PV */
 
@@ -533,6 +726,8 @@ int main(void)
 
     uint32_t last_report_tick = 0; // 500ms 串口状态汇报定时器
     uint32_t last_auto_tick   = 0; // 20ms 自动控制周期定时器
+    uint32_t manual_move_until = 0; // 【新增】手动点动截止时间戳
+    uint8_t  manual_is_moving  = 0; // 【新增】手动点动运行标志
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -543,78 +738,99 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 	  // 1. 实时监听串口指令
-	      if (HAL_UART_Receive(&huart1, &rx_data, 1, 10) == HAL_OK)
+	  if (HAL_UART_Receive(&huart1, &rx_data, 1, 1) == HAL_OK)
+	  {
+	      if (rx_data == 'm' || rx_data == 'M')
 	      {
-	          if (rx_data == 'm' || rx_data == 'M')
+	          manual_is_moving = 0; // 切换模式时清除点动状态
+	          Toggle_Mode();
+	      }
+	      else if (rx_data == '1')
+	      {
+	          Set_Target_Manual_Override(1);
+	      }
+	      else if (rx_data == '2')
+	      {
+	          Set_Target_Manual_Override(2);
+	      }
+	      else if (rx_data == '3')
+	      {
+	          Set_Target_Manual_Override(3);
+	      }
+	      else if (current_mode == MODE_MANUAL)
+	      {
+	          if (rx_data == 'c' || rx_data == 'C')
 	          {
-	              Toggle_Mode(); // 切换 Auto / Manual
+	              Servo_SetAngle(current_angle + 5);
 	          }
-	          else if (rx_data == '1')
+	          else if (rx_data == 'o' || rx_data == 'O')
 	          {
-	              Set_Target_Manual_Override(1); // 手动覆盖指定去 Ball 1
+	              Servo_SetAngle(current_angle - 5);
 	          }
-	          else if (rx_data == '2')
+	          else if (rx_data == 'w' || rx_data == 'W')
 	          {
-	              Set_Target_Manual_Override(2); // 手动覆盖指定去 Ball 2
+	              Car_Move(76, 76);
+	              manual_move_until = HAL_GetTick() + 100; // 前进点动 100ms（步幅太小可改 130，太大改 70）
+	              manual_is_moving  = 1;
+	              HAL_UART_Transmit(&huart1, (uint8_t *)"Step: Forward\r\n", 15, 100);
 	          }
-	          else if (rx_data == '3')
+	          else if (rx_data == 's' || rx_data == 'S')
 	          {
-	              Set_Target_Manual_Override(3); // 手动覆盖指定去 Ball 3
+	              Car_Move(-76, -76);
+	              manual_move_until = HAL_GetTick() + 100; // 后退点动 100ms
+	              manual_is_moving  = 1;
+	              HAL_UART_Transmit(&huart1, (uint8_t *)"Step: Backward\r\n", 16, 100);
 	          }
-	          else if (current_mode == MODE_MANUAL)
+	          else if (rx_data == 'a' || rx_data == 'A')
 	          {
-	              if (rx_data == 'c' || rx_data == 'C')
-	              {
-	                  Servo_SetAngle(current_angle + 5);
-	              }
-	              else if (rx_data == 'o' || rx_data == 'O')
-	              {
-	                  Servo_SetAngle(current_angle - 5);
-	              }
-	              else if (rx_data == 'w' || rx_data == 'W')
-	              {
-	                  Car_Move(60, 60);
-	                  HAL_UART_Transmit(&huart1, (uint8_t *)"Manual: Forward\r\n", 17, 100);
-	              }
-	              else if (rx_data == 's' || rx_data == 'S')
-	              {
-	                  Car_Move(-60, -60);
-	                  HAL_UART_Transmit(&huart1, (uint8_t *)"Manual: Backward\r\n", 18, 100);
-	              }
-	              else if (rx_data == 'a' || rx_data == 'A')
-	              {
-	                  Car_Move(-55, 55);
-	                  HAL_UART_Transmit(&huart1, (uint8_t *)"Manual: Left\r\n", 14, 100);
-	              }
-	              else if (rx_data == 'd' || rx_data == 'D')
-	              {
-	                  Car_Move(55, -55);
-	                  HAL_UART_Transmit(&huart1, (uint8_t *)"Manual: Right\r\n", 15, 100);
-	              }
-	              else if (rx_data == 'x' || rx_data == 'X')
-	              {
-	                  Car_Stop();
-	                  HAL_UART_Transmit(&huart1, (uint8_t *)"Manual: Stop\r\n", 14, 100);
-	              }
+	              Car_Move(-85, 85);
+	              manual_move_until = HAL_GetTick() + 80;  // 左转微调 80ms（转向动不了可把 85 改 95）
+	              manual_is_moving  = 1;
+	              HAL_UART_Transmit(&huart1, (uint8_t *)"Step: Left\r\n", 12, 100);
+	          }
+	          else if (rx_data == 'd' || rx_data == 'D')
+	          {
+	              Car_Move(85, -85);
+	              manual_move_until = HAL_GetTick() + 80;  // 右转微调 80ms
+	              manual_is_moving  = 1;
+	              HAL_UART_Transmit(&huart1, (uint8_t *)"Step: Right\r\n", 13, 100);
+	          }
+	          else if (rx_data == 'x' || rx_data == 'X')
+	          {
+	              Car_Stop();
+	              manual_is_moving = 0;
+	              HAL_UART_Transmit(&huart1, (uint8_t *)"Manual: Stop\r\n", 14, 100);
 	          }
 	      }
+	  }
 
-	      // 2. 自动模式高速闭环控制（每 20ms 执行一次巡线决策）
-	      if (current_mode == MODE_AUTO)
+	  // 【新增】点动时间到达后自动刹车
+	  if (current_mode == MODE_MANUAL && manual_is_moving)
+	  {
+	      if ((int32_t)(HAL_GetTick() - manual_move_until) >= 0)
 	      {
-	          if (HAL_GetTick() - last_auto_tick >= 20)
-	          {
-	              last_auto_tick = HAL_GetTick();
-	              Auto_Task_Run();
-	          }
+	          Car_Stop();
+	          manual_is_moving = 0;
 	      }
+	  }
+
+	      // 2. 自动模式高速闭环控制（每 5ms 执行一次巡线决策，每秒 200Hz 采样）
+	      	      if (current_mode == MODE_AUTO)
+	      	      {
+	      	          if (HAL_GetTick() - last_auto_tick >= 5)
+	      	          {
+	      	              last_auto_tick = HAL_GetTick();
+	      	              Auto_Task_Run();
+	      	          }
+	      	      }
 
 	      // 3. 定时串口状态回传（每 500ms 发送一次颜色与循迹数据）
-	      if (HAL_GetTick() - last_report_tick >= 500)
-	      {
-	          last_report_tick = HAL_GetTick();
-	          TCRT5000_ReadAndSend();
-	      }
+	      	    // 3. 仅在 MANUAL 模式下定时回传传感器状态
+	      	        if (current_mode == MODE_MANUAL && (HAL_GetTick() - last_report_tick >= 500))
+	      	        {
+	      	            last_report_tick = HAL_GetTick();
+	      	            TCRT5000_ReadAndSend();
+	      	        }
   }
   /* USER CODE END 3 */
 }
